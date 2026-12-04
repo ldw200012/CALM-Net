@@ -39,3 +39,8 @@ revision/queue/*.flag
 revision/results/v1-oldCALMNet/**/*.csv
 revision/results/v2-newCALMNet/**/*.csv
 revision/results/v2-newCALMNet/jsen.tex
+
+# local-only: revision notes, results, manuscripts, layout docs (kept on disk, not committed)
+docs/
+revision/
+revision_R1/
