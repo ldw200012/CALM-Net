@@ -1,6 +1,8 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import bisect
 import os.path as osp
+import shutil
+import warnings
 
 import mmcv
 import torch.distributed as dist
@@ -67,6 +69,21 @@ class EvalHook(BaseEvalHook):
 # in order to avoid strong version dependency, we did not directly
 # inherit EvalHook but BaseDistEvalHook.
 class DistEvalHook(BaseDistEvalHook):
+
+    def _save_ckpt(self, runner, key_score):
+        """Save best checkpoint and mirror to best_checkpoint.pth."""
+        super()._save_ckpt(runner, key_score)
+        if runner.rank != 0:
+            return
+
+        indicator = self.key_indicator
+        if indicator == 'auto':
+            indicator = 'ckpt'
+        best_path = osp.join(runner.work_dir, f'best_{indicator}.pth')
+        if osp.isfile(best_path):
+            dest = osp.join(runner.work_dir, 'best_checkpoint.pth')
+            shutil.copy2(best_path, dest)
+            runner.logger.info(f'Copied best checkpoint to {dest}')
 
     def __init__(self, *args, dynamic_intervals=None, **kwargs):
         super(DistEvalHook, self).__init__(*args, **kwargs)
@@ -180,8 +197,16 @@ class DistEvalHook(BaseDistEvalHook):
                 return None
 
             if self.key_indicator == 'auto':
-                # infer from eval_results
-                self._init_rule(self.rule, list(eval_res.keys())[0])
+                # Prefer retrieval / matching metrics over loss keys.
+                preferred = (
+                    'val_match_acc', 'val_mAP', 'val_rank1',
+                    'val_match_f1_pos', 'val_match_loss',
+                )
+                metric_key = next(
+                    (k for k in preferred if k in eval_res),
+                    list(eval_res.keys())[0],
+                )
+                self._init_rule(self.rule, metric_key)
             return eval_res[self.key_indicator]
 
         return None

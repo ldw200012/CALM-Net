@@ -25,9 +25,7 @@ model = dict(
     num_classes=num_classes,
     use_dgcnn=True,
 
-    # backbone=dict(type='PointNet'),
-    backbone=dict(type='PointNet_6C'),
-    # backbone=dict(type='ED_PointNet', ED_conv_out=16),
+    backbone=dict(type='PointNet'),
 
     cls_head=[dict(type='LinearRes', n_in=hidden_size, n_out=hidden_size, norm='GN',ng=ng),
               dict(type='Linear', in_features=hidden_size, out_features=num_classes)],

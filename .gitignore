@@ -10,3 +10,32 @@ runs_analysis/
 
 # C extensions
 *.so
+# ---- added 2026-12-04 (repo cleanup) ----
+# training outputs and checkpoints (kept on disk, never committed)
+revision/runs/
+*.pth
+# large analysis artifacts: per-pair prediction dumps and feature arrays
+revision/results/**/predictions/
+*.npz
+*.zip
+# LaTeX build artifacts and compiled PDFs of the manuscript
+*.aux
+*.bbl
+*.blg
+*.out
+*.fls
+*.fdb_latexmk
+*.synctex.gz
+*-eps-converted-to.pdf
+revision/manuscript/**/*.log
+revision/manuscript/jsen.pdf
+revision/manuscript/response/*.pdf
+# job-queue runtime files
+revision/queue/*.lock
+revision/queue/*.flag
+# local tool settings
+.claude/settings.local.json
+# superseded per-pair CSV dumps of earlier analysis rounds (summaries .md/.json stay tracked)
+revision/results/v1-oldCALMNet/**/*.csv
+revision/results/v2-newCALMNet/**/*.csv
+revision/results/v2-newCALMNet/jsen.tex

@@ -9,7 +9,7 @@ from itertools import islice
 from mmdet.datasets import DATASETS
 from lamtk.aggregation.loader import Loader
 from lamtk.aggregation.utils import filter_metadata_by_scene_ids, combine_metadata
-from mmdet3d.datasets.utils import get_or_create_nuscenes_dict
+from mmdet3d.datasets.utils import get_or_create_nuscenes_dict, get_or_create_nuscenes_dev_val_split
 
 from pathlib import Path
 
@@ -51,24 +51,76 @@ def load_metadata(metadata_path,use_fix=False):
          
     return sparse_metadata
 
-def load_nuscenes_metadata_split(metadata_path,version,train):
+def load_nuscenes_metadata_split(
+        metadata_path,
+        version,
+        train=None,
+        split=None,
+        dev_val_fraction=0.15,
+        dev_val_seed=0,
+        splits_filepath='Datasets/NuScenes-ReID/data/lstk/splits',
+        nuscenes_splits_filepath='Datasets/NuScenes-ReID/data/lstk',
+        nuscenes_dataroot='Datasets/NuScenes-ReID/data/nuscenes'):
     """Loads a specific split of the nuScenes dataset.
-    
+
     Args:
         metadata_path (str): Path to the metadata file.
-        version (str): Version of the dataset to load.
-        train (bool): Whether to load the training or validation split.
-        use_metadata_fix (bool): Whether to use the metadata fix(only relevant to ).
+        version (str): Version of the dataset to load (e.g. v1.0-trainval).
+        train (bool, optional): Legacy flag. train=True -> all official train
+            scenes; train=False -> official val (test) scenes.
+        split (str, optional): One of train_proper, dev_val, test, train, val.
+            Takes precedence over train when provided.
+        dev_val_fraction (float): Fraction of official train scenes for dev-val.
+        dev_val_seed (int): Seed for the deterministic dev-val scene split.
+        splits_filepath (str): Directory for saved dev-val split files.
+        nuscenes_splits_filepath (str): Directory for nuScenes dict pickles.
+        nuscenes_dataroot (str): Path to the nuScenes dataset root.
     """
+    version_key = version if version.startswith('v1.0-') else f'v1.0-{version}'
 
-    splits_by_scene = get_or_create_nuscenes_dict(filename='ds_name_to_scene_token.pkl',
-                                                        filepath='Datasets/NuScenes-ReID/data/lstk',
-                                                        nuscenes_dataroot='Datasets/NuScenes-ReID/data/nuscenes')
+    splits_by_scene = get_or_create_nuscenes_dict(
+        filename='ds_name_to_scene_token.pkl',
+        filepath=nuscenes_splits_filepath,
+        nuscenes_dataroot=nuscenes_dataroot,
+    )
 
-    metadata = load_metadata(metadata_path,use_fix=False)
-    split = splits_by_scene[version]['train'].values() if train else splits_by_scene[version]['val'].values()
+    metadata = load_metadata(metadata_path, use_fix=False)
 
-    return filter_metadata_by_scene_ids(metadata,split)
+    if split is None:
+        split = 'train' if train else 'test'
+
+    if split in ('train', 'train_full'):
+        scene_tokens = list(splits_by_scene[version_key]['train'].values())
+    elif split == 'train_proper':
+        dev_val_split = get_or_create_nuscenes_dev_val_split(
+            version=version_key,
+            filepath=splits_filepath,
+            dev_val_fraction=dev_val_fraction,
+            seed=dev_val_seed,
+            nuscenes_splits_filepath=nuscenes_splits_filepath,
+            nuscenes_dataroot=nuscenes_dataroot,
+        )
+        scene_tokens = dev_val_split['train_proper_scene_tokens']
+    elif split == 'dev_val':
+        dev_val_split = get_or_create_nuscenes_dev_val_split(
+            version=version_key,
+            filepath=splits_filepath,
+            dev_val_fraction=dev_val_fraction,
+            seed=dev_val_seed,
+            nuscenes_splits_filepath=nuscenes_splits_filepath,
+            nuscenes_dataroot=nuscenes_dataroot,
+        )
+        scene_tokens = dev_val_split['dev_val_scene_tokens']
+    elif split in ('test', 'val'):
+        scene_tokens = list(splits_by_scene[version_key]['val'].values())
+    else:
+        raise ValueError(
+            f'Unknown split "{split}". Expected one of: '
+            'train_proper, dev_val, test, train, val.'
+        )
+
+    print(f'[load_nuscenes_metadata_split] split={split}, scenes={len(scene_tokens)}')
+    return filter_metadata_by_scene_ids(metadata, scene_tokens)
 
 @DATASETS.register_module()
 class ObjectLoaderSparseBase(Loader):
@@ -137,7 +189,11 @@ class ObjectLoaderSparseBase(Loader):
                     obj_buckets[key] = [n]
             obj['buckets'] = obj_buckets
             obj['distribution'] = np.array([len(obj['buckets'].get(x,[])) for x in self.buckets])
-            obj['distribution'] = obj['distribution']/obj['distribution'].sum()
+            dist_sum = obj['distribution'].sum()
+            if dist_sum > 0:
+                obj['distribution'] = obj['distribution'] / dist_sum
+            else:
+                obj['distribution'] = np.ones(len(self.buckets)) / len(self.buckets)
 
     def get_all_buckets(self,index):
         """This function is used to accumulated the distribution of the power two 
@@ -281,16 +337,27 @@ class ObjectLoaderSparseBase(Loader):
 @DATASETS.register_module()
 class ObjectLoaderSparseNuscenes(ObjectLoaderSparseBase):
     def __init__(self,
-                 train,
                  version,
                  metadata_path,
+                 train=None,
+                 split=None,
+                 dev_val_fraction=0.15,
+                 dev_val_seed=0,
+                 splits_filepath='Datasets/NuScenes-ReID/data/lstk/splits',
                  *args,
                  use_metdata_fix=False,
                  **kwargs):
-        # print("CALLING ObjectLoaderSparseNuscenes ...")
         print("mp: ", metadata_path)
-        metadata = load_nuscenes_metadata_split(metadata_path,version,train)
-        super().__init__(*args,metadata=metadata,**kwargs)
+        metadata = load_nuscenes_metadata_split(
+            metadata_path,
+            version,
+            train=train,
+            split=split,
+            dev_val_fraction=dev_val_fraction,
+            dev_val_seed=dev_val_seed,
+            splits_filepath=splits_filepath,
+        )
+        super().__init__(*args, metadata=metadata, **kwargs)
 
         self.sample_to_keyframes = get_or_create_nuscenes_dict(filename='sample_to_keyframes.pkl',
                                                                         filepath='Datasets/NuScenes-ReID/data/lstk',

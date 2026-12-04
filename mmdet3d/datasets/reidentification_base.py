@@ -9,7 +9,7 @@ from mmcv.runner import get_dist_info
 from mmcv.parallel import DataContainer as DC
 
 from mmdet.datasets import DATASETS
-from mmdet3d.datasets.utils import MatchingEval
+from mmdet3d.datasets.utils import MatchingEval, compute_rank1_and_map
 from .utils import (make_tup_str, to_tensor, subsamplePC, fps_or_interpolate, rand_crop)
 from .builder import build_dataset
 
@@ -30,6 +30,7 @@ class ReIDDatasetBase(object):
                  validation_seed=0,
                  load_dims=[3],
                  eigen_knn_size=10,
+                 recompute_eigen_onthefly=False,
                  sparse_loader=dict):
         super().__init__()
 
@@ -62,6 +63,15 @@ class ReIDDatasetBase(object):
         # Store eigenvalue computation parameters
         self.load_dims = load_dims[0]
         self.eigen_knn_size = eigen_knn_size
+
+        # E2: recompute the covariance spectrum on the SUBSAMPLED cloud (on-the-fly),
+        # instead of carrying precomputed full-crop eigenvalues. Set the module-level flag
+        # here in the main process so forked DataLoader workers inherit it.
+        self.recompute_eigen_onthefly = recompute_eigen_onthefly
+        if recompute_eigen_onthefly:
+            from .utils import _ONTHEFLY_EIGEN
+            _ONTHEFLY_EIGEN["enabled"] = True
+            _ONTHEFLY_EIGEN["knn"] = eigen_knn_size
 
     def maintain_api(self):
         # Maintain MMDetection3D API
@@ -165,6 +175,12 @@ class ReIDDatasetBase(object):
         else:
             vis_acc = None
 
+        rank1, map_score = None, None
+        if 'val_embed' in results and 'val_id' in results:
+            rank1, map_score = compute_rank1_and_map(
+                results['val_embed'], results['val_id'])
+            to_delete += ['val_embed', 'val_id']
+
         for x in to_delete:
             try:
                 del results[x]
@@ -187,6 +203,10 @@ class ReIDDatasetBase(object):
 
         if to_log:
             results.update(to_log)
+
+        if rank1 is not None:
+            results['val_rank1'] = rank1
+            results['val_mAP'] = map_score
 
         print("Evaluation took {} seconds".format(time.time() - t1))
         for k,v in results.items():
@@ -365,90 +385,93 @@ class ReIDDatasetBase(object):
 
 
         return other_token, taken_cls, density
-    
+
+    def _find_pool_in_buckets(self, class_buckets, start_b_idx, anchor_token=None):
+        """Find the nearest point-count bucket with available negative candidates."""
+        if not class_buckets:
+            return None, None
+
+        num_buckets = len(self.sparse_loader.buckets)
+        start_b_idx = max(0, min(start_b_idx, num_buckets - 1))
+
+        for offset in range(num_buckets):
+            candidate_indices = []
+            if offset == 0:
+                candidate_indices.append(start_b_idx)
+            else:
+                lower = start_b_idx - offset
+                upper = start_b_idx + offset
+                if lower >= 0:
+                    candidate_indices.append(lower)
+                if upper < num_buckets:
+                    candidate_indices.append(upper)
+
+            for b_idx in candidate_indices:
+                b = self.sparse_loader.buckets[b_idx]
+                pool = class_buckets.get(b, [])
+                if anchor_token is None:
+                    if len(pool) >= 1:
+                        return b, pool
+                else:
+                    candidates = [entry for entry in pool if entry[0] != anchor_token]
+                    if len(candidates) >= 1:
+                        return b, candidates
+
+        return None, None
+
+    def _pick_negative_from_pool(self, pool, anchor_token):
+        candidates = [entry[0] for entry in pool if entry[0] != anchor_token]
+        if not candidates:
+            return None
+        return np.random.choice(candidates)
+
     def get_random_other_even_val(self,taken_idx,taken_cls, pts,i=None):
         """get a random index other than the one specified while ensuring 
            the corresponding class is the same and the number of points fall within the same bucket"""
 
-        # Get the bucket
-        b_idx = int(self.sparse_loader.special_log(pts))
-        b = self.sparse_loader.buckets[b_idx]
+        start_b_idx = int(self.sparse_loader.special_log(pts))
+        cls_name = self.idx_to_cls_fp.get(taken_cls)
+        if cls_name is None:
+            raise AttributeError(f'Invalid class id {taken_cls}')
 
-        if np.random.choice([0,1]) == 1:
-            # sample True Positive
+        anchor_token = self.obj_tokens[i] if i is not None else self.obj_tokens[taken_idx]
+        fp_cls_name = f'FP_{cls_name}'
 
-            #get possible samples
-            extracted = False
-            while not extracted:
-                try:
-                    tps = self.tp_buckets[self.idx_to_cls_fp[taken_cls]][b]
-                    if len(tps) == 1:
-                        b_idx -= 1
-                        b = self.sparse_loader.buckets[b_idx]
-                        # print('lowering idx for TP bucket',b)
-                        continue
+        use_fp = np.random.choice([0, 1]) == 1
+        if use_fp and fp_cls_name not in self.fp_buckets:
+            use_fp = False
 
-                    extracted = True
-                except:
-                    b_idx -= 1
-                    b = self.sparse_loader.buckets[b_idx]
-                    # print('lowering idx for TP bucket',b)
+        b, pool, out_cls = None, None, taken_cls
+        if use_fp:
+            fp_cls_id = taken_cls + len(self.CLASSES)
+            b, pool = self._find_pool_in_buckets(
+                self.fp_buckets.get(fp_cls_name, {}), start_b_idx)
+            out_cls = fp_cls_id
 
-            if len(tps) == 1:
-                raise AttributeError(f"tps[other]: {tps} is of invalid size 1. This will cause an infinite loop.")
-                
-            if i is not None:
-                i = np.random.randint(0, len(self.obj_tokens))
-                other_token = self.obj_tokens[i]
-                while(other_token == self.obj_tokens[i]):
-                    other = np.random.choice(len(tps),1)[0] # Choose one object among class
-                    other_token = tps[other][0] # get token from tuple
-            else:
-                other_token = self.obj_tokens[taken_idx]
-                while(other_token == self.obj_tokens[taken_idx]):
-                    other = np.random.choice(len(tps),1)[0] # Choose one object among class
-                    other_token = tps[other][0] # get token from tuple
-        else:
-            # Sample False Positive
+        if pool is None:
+            b, pool = self._find_pool_in_buckets(
+                self.tp_buckets.get(cls_name, {}), start_b_idx, anchor_token=anchor_token)
+            out_cls = taken_cls
 
-            #increment class
-            taken_cls += len(self.CLASSES)
-            extracted = False
-            while not extracted:
-                try:
-                    fps = self.fp_buckets[self.idx_to_cls_fp[taken_cls]][b] # [('FP_0000958', 1), ('FP_0001104', 1), ('FP_0001155', 1), ...]
-                    extracted = True
-                except KeyError:
-                    # print("For class :{}".format(self.idx_to_cls_fp[taken_cls]),
-                        #   sorted([(k,len(v),) for k,v in self.fp_buckets.items()],key=lambda x: x[1]))
-                    b_idx -= 1
-                    b = self.sparse_loader.buckets[b_idx]
-                    # print('lowering idx for FP bucket',b)
-            # print("fps len: ", len(fps))
-            if len(fps) == 0:
-                print('b',b)
-                print('cls_idx',taken_cls)
-                print('fps',fps)
-                raise AttributeError(f"fps: {fps} is of invalid size 0. This will cause an infinite loop.")
-                
-            # print("i: ", i)
-            if i is not None:
-                i = np.random.randint(0, len(self.obj_tokens))
-                other_token = self.obj_tokens[i]
-                # print("i is not None: ", other_token)
-                while(other_token == self.obj_tokens[i]):
-                    # print("self & other: ", self.obj_tokens[i], "&", other_token)
-                    other = np.random.choice(len(fps),1)[0] # Choose one object among class
-                    other_token = fps[other][0] # get token from tuple
-            else:
-                other_token = self.obj_tokens[taken_idx]
-                # print("i is None: ", other_token)
-                while(other_token == self.obj_tokens[taken_idx]):
-                    other = np.random.choice(len(fps),1)[0] # Choose one object among class
-                    other_token = fps[other][0] # get token from tuple
-            
-        frame = np.random.choice(self.sparse_loader.obj_infos[other_token]['buckets'][b],1)[0]
-        return other_token, taken_cls, frame
+        if pool is None and fp_cls_name in self.fp_buckets:
+            fp_cls_id = taken_cls + len(self.CLASSES)
+            b, pool = self._find_pool_in_buckets(
+                self.fp_buckets.get(fp_cls_name, {}), start_b_idx)
+            out_cls = fp_cls_id
+
+        if pool is None:
+            raise AttributeError(
+                f'No validation negative candidates for class {cls_name} with '
+                f'{pts} points in the current split.'
+            )
+
+        other_token = self._pick_negative_from_pool(pool, anchor_token)
+        if other_token is None:
+            other = np.random.choice(len(pool), 1)[0]
+            other_token = pool[other][0]
+
+        frame = np.random.choice(self.sparse_loader.obj_infos[other_token]['buckets'][b], 1)[0]
+        return other_token, out_cls, frame
 
     def return_item(self,s1,s2,l1,l2,id1,id2):
         # print("\033[91mReIDDatasetBase return_item | s1 size: \033[0m", s1.shape)

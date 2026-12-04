@@ -26,8 +26,6 @@ model = dict(
     use_dgcnn=True,
 
     backbone=dict(type='DGCNN', emb_dims=downsample_input),
-    # backbone=dict(type='DGCNN_6C', emb_dims=downsample_input),
-    # backbone=dict(type='ED_DGCNN', emb_dims=downsample_input, ED_conv_out=8),
 
     cls_head=[dict(type='LinearRes', n_in=hidden_size, n_out=hidden_size, norm='GN',ng=ng),
               dict(type='Linear', in_features=hidden_size, out_features=num_classes)],

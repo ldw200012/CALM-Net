@@ -24,6 +24,36 @@ from mmdet3d.utils import get_root_logger, convert_sync_batchnorm, recursive_eva
 from tools.utils import setup_tensorboard_logger
 from tools.tqdm_progress_hook import TQDMProgressBarHook
 
+def _print_eval_dataset_info(dataset, cfg, dataloader_kwargs, label, export_pairs=False, output_dir='.'):
+    """Print stats for a fixed-pair evaluation dataset."""
+    print(f"\n📊 {label}:")
+    print("-" * 50)
+    print(f"  • Total samples: {len(dataset):,}")
+    print(f"  • Dataset class: {dataset.__class__.__name__}")
+
+    if hasattr(dataset, 'sparse_loader') and hasattr(dataset.sparse_loader, 'obj_infos'):
+        total_frames = 0
+        total_objects = len(dataset.sparse_loader.obj_infos)
+        print(f"  • Total objects: {total_objects}")
+        for obj_info in dataset.sparse_loader.obj_infos.values():
+            total_frames += len(obj_info['num_pts'])
+        print(f"  • Total frames across all objects: {total_frames:,}")
+
+    val_kwargs = dataloader_kwargs.get('val', {})
+    val_samples_per_gpu = cfg.data.get("val_samples_per_gpu", 1)
+    print(f"  • Batch size: {val_samples_per_gpu}")
+    print(f"  • Workers: {cfg.data.workers_per_gpu}")
+    print(f"  • Prefetch factor: {val_kwargs.get('prefetch_factor', 'N/A')}")
+    print(f"  • Shuffle: {val_kwargs.get('shuffle', 'N/A')}")
+    print(f"  • Persistent workers: {val_kwargs.get('persistent_workers', 'N/A')}")
+
+    if hasattr(dataset, 'val_positives') and hasattr(dataset, 'val_negatives'):
+        print(f"  • Number of positive pairs: {len(dataset.val_positives)}")
+        print(f"  • Number of negative pairs: {len(dataset.val_negatives)}")
+        if export_pairs:
+            export_val_pairs(dataset, output_dir=output_dir)
+
+
 def print_dataset_info(datasets, cfg, dataloader_kwargs):
     """Print detailed information about training and validation datasets."""
     print("\n" + "="*80)
@@ -88,55 +118,45 @@ def print_dataset_info(datasets, cfg, dataloader_kwargs):
                 cls_name = dataset.idx_to_cls.get(cls_id, f"Class_{cls_id}")
                 print(f"    - {cls_name}: {count} objects")
     
-    # Validation dataset info
-    if cfg.validate:
-        print("\n📊 VALIDATION DATASET:")
-        print("-" * 50)
-        try:
-            val_dataset = build_dataset(cfg.data.val, dict(test_mode=True))
-            print(f"  • Total samples: {len(val_dataset):,}")
-            print(f"  • Dataset class: {val_dataset.__class__.__name__}")
-            
-            # Print detailed frame information for validation
-            if hasattr(val_dataset, 'sparse_loader') and hasattr(val_dataset.sparse_loader, 'obj_infos'):
-                total_frames = 0
-                total_objects = len(val_dataset.sparse_loader.obj_infos)
-                print(f"  • Total objects: {total_objects}")
-                # print(f"  • Frame counts per object:")
-                for obj_id, obj_info in val_dataset.sparse_loader.obj_infos.items():
-                    frame_count = len(obj_info['num_pts'])
-                    total_frames += frame_count
-                    # print(f"    - {obj_id}: {frame_count} frames")
-                print(f"  • Total frames across all objects: {total_frames:,}")
-            
-            if hasattr(val_dataset, 'dataset'):
-                print(f"  • Base dataset: {type(val_dataset.dataset).__name__}")
-                if hasattr(val_dataset.dataset, 'ann_file'):
-                    print(f"  • Annotation file: {val_dataset.dataset.ann_file}")
-            
-            # Print validation data loading configuration
-            val_kwargs = dataloader_kwargs.get('val', {})
-            val_samples_per_gpu = cfg.data.get("val_samples_per_gpu", 1)
-            print(f"  • Batch size: {val_samples_per_gpu}")
-            print(f"  • Workers: {cfg.data.workers_per_gpu}")
-            print(f"  • Prefetch factor: {val_kwargs.get('prefetch_factor', 'N/A')}")
-            print(f"  • Shuffle: {val_kwargs.get('shuffle', 'N/A')}")
-            print(f"  • Persistent workers: {val_kwargs.get('persistent_workers', 'N/A')}")
+    # Split protocol
+    print("\n📂 SPLIT PROTOCOL:")
+    print("-" * 50)
+    print("  • train      -> train_proper scenes (official train minus dev-val)")
+    print("  • val        -> dev_val scenes (early stopping, fixed pairs)")
+    if 'test' in cfg.data:
+        print("  • test       -> official val scenes (held-out final evaluation)")
+    dev_val_fraction = cfg.get('dev_val_fraction', 'N/A')
+    dev_val_seed = cfg.get('dev_val_seed', 'N/A')
+    max_combinations = cfg.get('max_combinations', 'N/A')
+    print(f"  • dev_val_fraction: {dev_val_fraction}")
+    print(f"  • dev_val_seed: {dev_val_seed}")
+    print(f"  • max_combinations: {max_combinations}")
 
-            # Print number of positive and negative pairs for validation dataset
-            if hasattr(val_dataset, 'val_positives') and hasattr(val_dataset, 'val_negatives'):
-                print(f"  • Number of positive pairs: {len(val_dataset.val_positives)}")
-                print(f"  • Number of negative pairs: {len(val_dataset.val_negatives)}")
-                # Print which objects are used for positive and negative pairs
-                pos_obj_set = set([sample['tok'] for sample in val_dataset.val_positives])
-                neg_obj_set = set([sample['tok2'] for sample in val_dataset.val_negatives])
-                # print(f"  • Objects used for positive pairs: {sorted(pos_obj_set)}")
-                # print(f"  • Objects used as negative pair targets: {sorted(neg_obj_set)}")
-                # Export all validation pairs to a timestamped txt file
-                export_val_pairs(val_dataset, output_dir=cfg.run_dir)
-            
-        except Exception as e:
-            print(f"  • Error building validation dataset: {e}")
+    eval_only = cfg.model.get('eval_only', False)
+    if eval_only and 'test' in cfg.data:
+        print("  • Runtime eval split: test (eval_only=True)")
+    else:
+        print("  • Runtime eval split: dev_val (training / early stopping)")
+
+    # Dev-val and test dataset info
+    if cfg.validate or eval_only:
+        if 'val' in cfg.data:
+            try:
+                dev_val_dataset = build_dataset(cfg.data.val, dict(test_mode=True))
+                _print_eval_dataset_info(
+                    dev_val_dataset, cfg, dataloader_kwargs, 'DEV-VAL DATASET',
+                    export_pairs=not eval_only, output_dir=cfg.run_dir)
+            except Exception as e:
+                print(f"\n📊 DEV-VAL DATASET:\n  • Error building dataset: {e}")
+
+        if 'test' in cfg.data:
+            try:
+                test_dataset = build_dataset(cfg.data.test, dict(test_mode=True))
+                _print_eval_dataset_info(
+                    test_dataset, cfg, dataloader_kwargs, 'TEST DATASET',
+                    export_pairs=eval_only, output_dir=cfg.run_dir)
+            except Exception as e:
+                print(f"\n📊 TEST DATASET:\n  • Error building dataset: {e}")
     
     # Model configuration
     print("\n🤖 MODEL CONFIGURATION:")
@@ -163,6 +183,36 @@ def print_dataset_info(datasets, cfg, dataloader_kwargs):
     
     print("\n" + "="*80)
     print()
+
+def apply_dataset_overrides(cfg, load_dims=None, val_subsample_mode=None,
+                            recompute_eigen_onthefly=False):
+    """Override dataset load_dims and val_subsample_mode from CLI."""
+    if load_dims is None and val_subsample_mode is None and not recompute_eigen_onthefly:
+        return
+
+    load_dims_list = [load_dims] if load_dims is not None else None
+    load_feats = None
+    if load_dims_list is not None:
+        load_feats = ['xyz_eigen'] if load_dims_list[0] == 6 else ['xyz']
+        if hasattr(cfg, 'load_dims'):
+            cfg.load_dims = load_dims_list
+        if hasattr(cfg, 'load_feats'):
+            cfg.load_feats = load_feats
+
+    for split in ('train', 'val', 'test'):
+        if split not in cfg.data:
+            continue
+        split_cfg = cfg.data[split]
+        if load_dims_list is not None:
+            split_cfg.load_dims = load_dims_list
+            if 'sparse_loader' in split_cfg:
+                split_cfg.sparse_loader.load_dims = load_dims_list
+                split_cfg.sparse_loader.load_feats = load_feats
+        if val_subsample_mode is not None:
+            split_cfg.val_subsample_mode = val_subsample_mode
+        if recompute_eigen_onthefly:
+            split_cfg.recompute_eigen_onthefly = True
+
 
 def export_val_pairs(val_dataset, output_dir="."):
     now = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -224,11 +274,48 @@ def main():
         default=None,
         help='prefix for tensorboard logging',
     )
+    parser.add_argument(
+        "--load-dims",
+        type=int,
+        choices=[3, 6],
+        default=None,
+        help="Point cloud dimensions to load (3=xyz, 6=xyz+eigenvalues)",
+    )
+    parser.add_argument(
+        "--val-subsample-mode",
+        type=str,
+        choices=["random", "fps", "rand_crop"],
+        default=None,
+        help="Validation subsample mode",
+    )
+    parser.add_argument(
+        "--recompute-eigen-onthefly",
+        action="store_true",
+        help="E2: load xyz only and recompute the covariance spectrum on the subsampled "
+             "cloud on the fly (use with --load-dims 3)",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="Random seed for Python/NumPy/PyTorch and DataLoader workers",
+    )
+    parser.add_argument(
+        "--deterministic",
+        action="store_true",
+        help="Enable deterministic cuDNN behavior (slower but reproducible)",
+    )
     args, opts = parser.parse_known_args()
 
     if 'configs_reid' in args.config.split('/')[0]:
         print("Loading config from configs_reid: ", args.config)
         cfg = Config.fromfile(args.config)
+        apply_dataset_overrides(cfg, args.load_dims, args.val_subsample_mode,
+                                recompute_eigen_onthefly=args.recompute_eigen_onthefly)
+        if args.seed is not None:
+            cfg.seed = args.seed
+        if args.deterministic:
+            cfg.deterministic = True
         cfg = setup_tensorboard_logger(cfg, args, args.tensorboard_prefix, args.checkpoint)
         dataloader_kwargs=cfg.dataloader_kwargs
     else:

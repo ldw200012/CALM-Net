@@ -185,6 +185,81 @@ def get_or_create_nuscenes_dict(filename,filepath='Datasets/NuScenes-ReID/data/n
             import json
             return json.load(f)
 
+
+def get_or_create_nuscenes_dev_val_split(
+        version='v1.0-trainval',
+        filepath='Datasets/NuScenes-ReID/data/lstk/splits',
+        filename=None,
+        dev_val_fraction=0.15,
+        seed=0,
+        nuscenes_splits_filepath='Datasets/NuScenes-ReID/data/lstk',
+        nuscenes_dataroot='Datasets/NuScenes-ReID/data/nuscenes'):
+    """Create or load a fixed scene-level dev-val split from official train scenes.
+
+    Official nuScenes val scenes are reserved for held-out test evaluation.
+    A deterministic subset of official train scenes is held out as dev-val
+    for early stopping and model selection.
+    """
+    if filename is None:
+        version_tag = version.replace('.', '_')
+        filename = f'dev_val_split_{version_tag}.pkl'
+
+    split_path = osp.join(filepath, filename)
+    rank, world_size = get_dist_info()
+
+    if not osp.isfile(split_path) and rank == 0:
+        splits_by_scene = get_or_create_nuscenes_dict(
+            filename='ds_name_to_scene_token.pkl',
+            filepath=nuscenes_splits_filepath,
+            nuscenes_dataroot=nuscenes_dataroot,
+        )
+        train_dict = splits_by_scene[version]['train']
+        train_names = sorted(train_dict.keys())
+        rng = np.random.RandomState(seed)
+        perm = rng.permutation(len(train_names))
+        shuffled_names = [train_names[i] for i in perm]
+
+        n_dev = max(1, int(round(len(train_names) * dev_val_fraction)))
+        dev_val_names = shuffled_names[:n_dev]
+        train_proper_names = shuffled_names[n_dev:]
+
+        split_info = dict(
+            version=version,
+            dev_val_fraction=dev_val_fraction,
+            seed=seed,
+            num_official_train_scenes=len(train_names),
+            num_dev_val_scenes=len(dev_val_names),
+            num_train_proper_scenes=len(train_proper_names),
+            dev_val_scene_names=dev_val_names,
+            train_proper_scene_names=train_proper_names,
+            dev_val_scene_tokens=[train_dict[n] for n in dev_val_names],
+            train_proper_scene_tokens=[train_dict[n] for n in train_proper_names],
+        )
+
+        os.makedirs(filepath, exist_ok=True)
+        with open(split_path, 'wb') as f:
+            import pickle as pkl
+            pkl.dump(split_info, f)
+
+        json_path = split_path.replace('.pkl', '.json')
+        with open(json_path, 'w') as f:
+            import json
+            json.dump(split_info, f, indent=2)
+
+        print(
+            f'Created dev-val split: {len(dev_val_names)} dev-val scenes, '
+            f'{len(train_proper_names)} train-proper scenes '
+            f'(fraction={dev_val_fraction}, seed={seed})'
+        )
+        print(f'Saved to {split_path}')
+
+    if world_size > 1:
+        dist.barrier()
+
+    with open(split_path, 'rb') as f:
+        import pickle as pkl
+        return pkl.load(f)
+
 ############################################
 # Waymo
 ############################################
@@ -536,6 +611,53 @@ class MatchingEval(object):
                     at_least_both=at_least_both,
                     for_a_pair=for_a_pair)
 
+
+def compute_rank1_and_map(embeddings, ids):
+    """Instance retrieval Rank-1 and mAP from pooled embeddings.
+
+    Uses leave-one-out evaluation: each sample is a query, all other
+    samples form the gallery. False-positive instances (id < 0) are skipped.
+    """
+    if embeddings.ndim != 2:
+        embeddings = embeddings.view(embeddings.size(0), -1)
+
+    ids_np = ids.detach().cpu().numpy().astype(np.int64)
+    valid = ids_np >= 0
+    if valid.sum() < 2:
+        return 0.0, 0.0
+
+    embeddings = embeddings[valid]
+    ids_np = ids_np[valid]
+    embeddings = F.normalize(embeddings.float(), p=2, dim=1)
+    dist = torch.cdist(embeddings, embeddings, p=2).cpu().numpy()
+
+    n = len(ids_np)
+    rank1_hits = 0
+    ap_scores = []
+
+    for i in range(n):
+        qid = ids_np[i]
+        order = np.argsort(dist[i])
+        order = order[order != i]
+        if len(order) == 0:
+            continue
+
+        matches = (ids_np[order] == qid).astype(np.float32)
+        if matches[0] > 0:
+            rank1_hits += 1
+
+        num_rel = matches.sum()
+        if num_rel <= 0:
+            continue
+
+        cumsum = np.cumsum(matches)
+        precision = cumsum / (np.arange(len(matches)) + 1)
+        ap_scores.append((precision * matches).sum() / num_rel)
+
+    rank1 = rank1_hits / n
+    mAP = float(np.mean(ap_scores)) if ap_scores else 0.0
+    return rank1, mAP
+
 def set_seeds(seed=0):
     print("setting seed",seed)
     torch.manual_seed(seed)
@@ -602,6 +724,38 @@ def get_knn(coi_to_size, k_num=200):
             
     return obj_id_to_knn
 
+# --- E2: on-the-fly covariance spectrum (recompute on the SUBSAMPLED cloud) ---------
+# When enabled, the dataset loads xyz only ([N,3]) and the spectrum is recomputed on the
+# subsampled points here (matching tools/eval_reid_predictions.recompute_eigenvalues,
+# bit-exact), instead of carrying the precomputed full-crop eigenvalues. Set from
+# ReIDDatasetBase.__init__ (main process) so forked DataLoader workers inherit it.
+_ONTHEFLY_EIGEN = {"enabled": False, "knn": 10}
+
+
+def _recompute_eigen_np(xyz, k):
+    n = xyz.shape[0]
+    k = int(min(k, n))
+    d2 = ((xyz[:, None, :] - xyz[None, :, :]) ** 2).sum(-1)
+    idx = np.argpartition(d2, k - 1, axis=1)[:, :k]
+    nb = xyz[idx]
+    c = nb - nb.mean(axis=1, keepdims=True)
+    cov = np.einsum("nki,nkj->nij", c, c) / max(k - 1, 1)
+    ev = np.linalg.eigvalsh(cov.astype(np.float64))          # ascending
+    return np.clip(ev[:, ::-1], 0.0, None).astype(np.float32)  # descending, >=0
+
+
+def _maybe_append_eigen(arr):
+    """If E2 on-the-fly spectrum is enabled and arr is [N,3] xyz, append [N,3] recomputed
+    eigenvalues -> [N,6]. No-op otherwise (e.g. precomputed 6-channel path)."""
+    if not _ONTHEFLY_EIGEN["enabled"]:
+        return arr
+    a = np.asarray(arr, dtype=np.float32)
+    if a.ndim != 2 or a.shape[1] != 3:
+        return arr
+    ev = _recompute_eigen_np(a[:, :3].astype(np.float64), _ONTHEFLY_EIGEN["knn"])
+    return np.concatenate([a, ev], axis=1)
+
+
 def subsamplePC(PC, subsample_number, load_dims=3):
     """
     Subsample point cloud data.
@@ -639,8 +793,8 @@ def subsamplePC(PC, subsample_number, load_dims=3):
             # Create zero array with 6 channels (for eigenvalue data)
             num_channels = load_dims
             PC = np.zeros((num_channels, subsample_number))
-        
-        return np.moveaxis(PC,1,0)
+
+        return _maybe_append_eigen(np.moveaxis(PC,1,0))
     ################################################################# OPTION 2 ###################################
     elif subsample_option == 2:
         if subsample_number == 2048:
@@ -787,39 +941,26 @@ def fps_or_interpolate(xyz, npoint):
     N, C = np.shape(xyz)
 
     if N > npoint:
-        points_left = np.arange(len(xyz))
-        sample_inds = np.zeros(npoint, dtype='int')
-        dists = np.ones_like(points_left) * float('inf')
+        # Deterministic FPS: start from the point farthest from the centroid
+        # (coordinates only), then greedily add farthest points. This makes the
+        # subsample reproducible across eval harnesses (test.sh / analysis /
+        # eval_reid_predictions) and independent of global RNG, batch size and
+        # DataLoader worker ordering. Matches
+        # tools/eval_reid_predictions.py::deterministic_fps.
+        xyz = np.asarray(xyz)
+        coords = xyz[:, :3]
+        sample_inds = np.empty(npoint, dtype=np.int64)
+        dists = np.full(N, np.inf, dtype=np.float64)
+        last = int(np.argmax(((coords - coords.mean(axis=0)) ** 2).sum(-1)))
+        for i in range(npoint):
+            sample_inds[i] = last
+            d = ((coords - coords[last]) ** 2).sum(-1)
+            dists = np.minimum(dists, d)
+            last = int(np.argmax(dists))
 
-        selected = np.random.randint(N)
-        sample_inds[0] = points_left[selected]
-
-        points_left = np.delete(points_left, selected) # [P - 1]
-
-        for i in range(1, npoint):
-            # Find the distance to the last added point in selected
-            # and all the others
-            last_added = sample_inds[i-1]
-            
-            dist_to_last_added_point = ((xyz[last_added] - xyz[points_left])**2).sum(-1) # [P - i]
-
-            # If closer, updated distances
-            dists[points_left] = np.minimum(dist_to_last_added_point, dists[points_left]) # [P - i]
-
-            # We want to pick the one that has the largest nearest neighbour
-            # distance to the sampled points
-            selected = np.argmax(dists[points_left])
-            sample_inds[i] = points_left[selected]
-
-            # Update points_left
-            points_left = np.delete(points_left, selected)
-
-        mask = np.zeros(xyz.shape[0], dtype=bool)
-        mask[sample_inds] = True
-
-        return xyz[mask]
+        return _maybe_append_eigen(xyz[sample_inds])
     elif N == npoint:
-        return xyz
+        return _maybe_append_eigen(xyz)
     else:
         raise TypeError("subsample_sparse must be <= than min_points")
 

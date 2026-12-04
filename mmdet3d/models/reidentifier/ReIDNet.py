@@ -15,7 +15,7 @@ from mmdet3d.models.backbone.dgcnn_orig import DGCNN, DGCNN_6C, ED_DGCNN
 from mmdet3d.models.backbone.deepgcn import DeepGCN, DeepGCN_6C, ED_DeepGCN
 from mmdet3d.models.backbone.pointtransformer_backbone import PointTransformerBackbone, PointTransformerBackbone_6C, ED_PointTransformerBackbone
 from mmdet3d.models.backbone.spotr import SPoTr, SPoTr_6C, ED_SPoTr
-from mmdet3d.models.backbone.dualreidnet import DualReID, DualReID_6C, ED_DualReID
+from mmdet3d.models.backbone.dualreidnet import DualReID, DualReID_6C, ED_DualReID, ED_DualReID_Strong
 from mmdet3d.models.layers.attention import cross_attention, local_self_attention, cross_lin_attn
 from sklearn.decomposition import PCA
 from scipy.spatial.distance import cosine
@@ -44,7 +44,7 @@ module_obj = {
     'DeepGCN':DeepGCN, 'DeepGCN_6C':DeepGCN_6C, 'ED_DeepGCN':ED_DeepGCN,
     'PointTransformerBackbone':PointTransformerBackbone, 'PointTransformerBackbone_6C':PointTransformerBackbone_6C, 'ED_PointTransformerBackbone':ED_PointTransformerBackbone,
     'SPoTr':SPoTr, 'SPoTr_6C':SPoTr_6C, 'ED_SPoTr':ED_SPoTr,
-    'DualReID':DualReID, 'DualReID_6C':DualReID_6C, 'ED_DualReID':ED_DualReID,
+    'DualReID':DualReID, 'DualReID_6C':DualReID_6C, 'ED_DualReID':ED_DualReID, 'ED_DualReID_Strong':ED_DualReID_Strong,
 }
 
 def build_module(cfg):
@@ -518,6 +518,10 @@ class ReIDNet(BaseDetector):
         results['is_fp'] = torch.logical_or( (label_1 > 9) , (label_2 > 9) )
         results['num_points'] = torch.cat([size_1.unsqueeze(1),size_2.unsqueeze(1)],dim=1)
         results['val_vis_gt_all'] = torch.cat([vis_1.unsqueeze(1),vis_2.unsqueeze(1)],dim=1)
+
+        results['val_embed'] = torch.cat([
+            self.get_pooled_feats(h1), self.get_pooled_feats(h2)], dim=0)
+        results['val_id'] = torch.cat([id_1, id_2], dim=0)
 
         return [ results ]
 

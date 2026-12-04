@@ -109,10 +109,11 @@ def train_model(
     if validate:
         # Support batch_size > 1 in validation
         val_samples_per_gpu = cfg.data.pop("val_samples_per_gpu", 1)
-        # if val_samples_per_gpu > 1:
-        #     # Replace 'ImageToTensor' to 'DefaultFormatBundle'
-        #     cfg.data.val.pipeline = replace_ImageToTensor(cfg.data.val.pipeline)
-        val_dataset = build_dataset(cfg.data.val, dict(test_mode=True))
+        use_test_split = cfg.model.get('eval_only', False) and 'test' in cfg.data
+        eval_data_cfg = cfg.data.test if use_test_split else cfg.data.val
+        split_name = 'test' if use_test_split else 'dev_val'
+        logger.info(f'Building evaluation dataset from data.{split_name}')
+        val_dataset = build_dataset(eval_data_cfg, dict(test_mode=True))
         val_dataloader = build_dataloader(
             val_dataset,
             samples_per_gpu=val_samples_per_gpu,

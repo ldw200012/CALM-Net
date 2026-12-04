@@ -66,72 +66,101 @@ CLASSES = ['car','truck', 'construction_vehicle', 'bus', 'trailer','barrier', 'm
 
 version = 'trainval'
 train_metadata_version = 'trainval-det-both'
-val_metadata_version = 'trainval-det-both'
+test_metadata_version = 'trainval-det-both'
 resume_from = None
 
 #################### CUSTOMIZE HERE ####################
+# Defaults; override via tools/bash/train.sh or test.sh (--load-dims, --val-subsample-mode)
 load_dims = [6]       # [3] / [6]
+val_subsample_mode = "fps"  # "random" / "fps" / "rand_crop"
 eigen_knn_size = 10
 load_feats = ['xyz_eigen'] if load_dims[0] == 6 else ['xyz']
+
+# Scene-level split protocol:
+#   train_proper -> official train scenes minus dev-val (training)
+#   dev_val      -> fixed subset of official train scenes (early stopping)
+#   test         -> official val scenes (held-out final evaluation)
+dev_val_fraction = 0.15
+dev_val_seed = 0
+validation_seed = 0
+max_combinations = 15
+splits_filepath = 'Datasets/NuScenes-ReID/data/lstk/splits'
 #################### CUSTOMIZE HERE ####################
 
+_metadata_path = 'Datasets/NuScenes-ReID/data/lstk/sparse-{}/metadata/metadata.pkl'.format(train_metadata_version)
+_data_root = 'Datasets/NuScenes-ReID/data/lstk/sparse-{}'.format(train_metadata_version)
+_nuscenes_version = 'v1.0-{}'.format(version)
+
+_sparse_loader_common = dict(
+    type='ObjectLoaderSparseNuscenes',
+    version=_nuscenes_version,
+    tracking_classes=tracking_classes,
+    metadata_path=_metadata_path,
+    data_root=_data_root,
+    min_points=128,
+    load_scene=True,
+    load_objects=True,
+    load_feats=load_feats,
+    load_dims=load_dims,
+    dev_val_fraction=dev_val_fraction,
+    dev_val_seed=dev_val_seed,
+    splits_filepath=splits_filepath,
+)
+
+_eval_dataset_common = dict(
+    type='ReIDDatasetNuscenesFPValEven',
+    cls_to_idx=cls_to_idx,
+    cls_to_idx_fp=cls_to_idx_fp,
+    tracking_classes=tracking_classes,
+    tracking_classes_fp=tracking_classes_fp,
+    subsample_sparse=128,
+    subsample_mode="random",
+    val_subsample_mode=val_subsample_mode,
+    CLASSES=CLASSES,
+    return_mode='dict',
+    verbose=False,
+    validation_seed=validation_seed,
+    max_combinations=max_combinations,
+    load_dims=load_dims,
+    eigen_knn_size=eigen_knn_size,
+)
+
 data = dict(
-    samples_per_gpu=128,
+    samples_per_gpu=192,
     val_samples_per_gpu=256,
     workers_per_gpu=4,
-    train=dict(type='ReIDDatasetNuscenesFP',
-               cls_to_idx=cls_to_idx,
-               cls_to_idx_fp=cls_to_idx_fp,
-               tracking_classes=tracking_classes,
-               tracking_classes_fp=tracking_classes_fp,
-               subsample_sparse=128,
-               subsample_mode="random",
-               val_subsample_mode="fps",
-               CLASSES=CLASSES,
-               return_mode='dict',
-               verbose=False,
-               validation_seed=0,
-               load_dims=load_dims,  # New option to use pre-computed eigenvalues
-               eigen_knn_size=eigen_knn_size,  # KNN sample size used for eigenvalue computation
-               sparse_loader=dict(type='ObjectLoaderSparseNuscenes',
-                                train=True,
-                                version='v1.0-{}'.format(version),
-                                tracking_classes=tracking_classes,
-                                metadata_path='Datasets/NuScenes-ReID/data/lstk/sparse-{}/metadata/metadata.pkl'.format(train_metadata_version),
-                                data_root='Datasets/NuScenes-ReID/data/lstk/sparse-{}'.format(train_metadata_version),
-                                min_points=128,
-                                load_scene=True,
-                                load_objects=True,
-                                load_feats=load_feats,
-                                load_dims=load_dims,
-                                )  # Changed from [3] to [6]
-            ),
-    val=dict(type='ReIDDatasetNuscenesFPValEven',
-               cls_to_idx=cls_to_idx,
-               cls_to_idx_fp=cls_to_idx_fp,
-               tracking_classes=tracking_classes,
-               tracking_classes_fp=tracking_classes_fp,
-               subsample_sparse=128,
-               subsample_mode="random",
-               val_subsample_mode="fps",
-               CLASSES=CLASSES,
-               return_mode='dict',
-               verbose=False,
-               validation_seed=0,
-               max_combinations=2,
-               load_dims=load_dims,  # New option to use pre-computed eigenvalues
-               eigen_knn_size=eigen_knn_size,  # KNN sample size used for eigenvalue computation
-               sparse_loader=dict(type='ObjectLoaderSparseNuscenes',
-                                train=False,
-                                version='v1.0-{}'.format(version),
-                                tracking_classes=tracking_classes,
-                                metadata_path='Datasets/NuScenes-ReID/data/lstk/sparse-{}/metadata/metadata.pkl'.format(train_metadata_version),
-                                data_root='Datasets/NuScenes-ReID/data/lstk/sparse-{}'.format(train_metadata_version),
-                                min_points=128,
-                                load_scene=True,
-                                load_objects=True,
-                                load_feats=load_feats,
-                                load_dims=load_dims,
-                                ) # Changed from [3] to [6]
-            )
+    train=dict(
+        type='ReIDDatasetNuscenesFP',
+        cls_to_idx=cls_to_idx,
+        cls_to_idx_fp=cls_to_idx_fp,
+        tracking_classes=tracking_classes,
+        tracking_classes_fp=tracking_classes_fp,
+        subsample_sparse=128,
+        subsample_mode="random",
+        val_subsample_mode=val_subsample_mode,
+        CLASSES=CLASSES,
+        return_mode='dict',
+        verbose=False,
+        validation_seed=validation_seed,
+        load_dims=load_dims,
+        eigen_knn_size=eigen_knn_size,
+        sparse_loader=dict(
+            **_sparse_loader_common,
+            split='train_proper',
+        ),
+    ),
+    val=dict(
+        **_eval_dataset_common,
+        sparse_loader=dict(
+            **_sparse_loader_common,
+            split='dev_val',
+        ),
+    ),
+    test=dict(
+        **_eval_dataset_common,
+        sparse_loader=dict(
+            **_sparse_loader_common,
+            split='test',
+        ),
+    ),
 )

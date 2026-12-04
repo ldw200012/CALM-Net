@@ -21,7 +21,8 @@ model = dict(
 
     # backbone=dict(type='DualReID'),
     # backbone=dict(type='DualReID_6C'),
-    backbone=dict(type='ED_DualReID', ED_conv_out=4),
+    # backbone=dict(type='ED_DualReID', ED_conv_out=4, nsample=[16,16,16], SA_conv_out=128),
+    backbone=dict(type='ED_DualReID_Strong'),
 
     match_head=[dict(type='LinearRes', n_in=hidden_size_match, n_out=hidden_size_match, norm='GN',ng=8),
                 dict(type='Linear', in_features=hidden_size_match, out_features=1)],
@@ -45,6 +46,3 @@ model = dict(
     local_stage1=dict(type='local_self_attention',d_model=output_feat_size,nhead=2,attention='linear',knum=48,pos_size=output_feat_size),
     local_stage2=dict(type='local_self_attention',d_model=output_feat_size,nhead=2,attention='linear',knum=48,pos_size=output_feat_size),
 )
-
-
-                 

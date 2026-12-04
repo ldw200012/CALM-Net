@@ -181,7 +181,6 @@ class DGCNN(nn.Module):
         x = self.conv4(x)
         x4 = x.max(dim=-1, keepdim=False)[0]
 
-
         x = torch.cat((x1, x2, x3, x4), dim=1)
 
         feats = self.conv5(x)
@@ -262,10 +261,25 @@ class DGCNN_6C(nn.Module):
         # Return only 3D coordinates for attention layers
         return xyz_coords, feats
     
+from mmdet3d.models.backbone.curv_embed import CurvEmbed
+
+
 class ED_DGCNN(nn.Module):
-    def __init__(self,dropout=0.5,emb_dims=1024, k=20, output_channels=40, ED_conv_out=8):
+    def __init__(
+        self,
+        dropout=0.5,
+        emb_dims=1024,
+        k=20,
+        output_channels=40,
+        ED_conv_out=8,
+        curv_embed_mode="raw_eig",
+        num_freqs=6,
+        knn_size=10,
+    ):
         super(ED_DGCNN, self).__init__()
-        print("\033[91mED_DGCNN Created\033[0m")
+        print(
+            f"\033[91mED_DGCNN Created (curv_embed_mode={curv_embed_mode})\033[0m"
+        )
 
         self.k = k
         self.bn1 = nn.BatchNorm2d(64)
@@ -291,10 +305,13 @@ class ED_DGCNN(nn.Module):
                                    nn.LeakyReLU(negative_slope=0.2))
 
         self.ED_conv_out = ED_conv_out
-        self.sub3_ED = nn.Sequential(
-                            nn.Linear(3, ED_conv_out),
-                            nn.ReLU(),
-                            nn.Linear(ED_conv_out, ED_conv_out))
+        self.curv_embed_mode = curv_embed_mode
+        self.sub3_ED = CurvEmbed(
+            mode=curv_embed_mode,
+            hidden_dim=ED_conv_out,
+            num_freqs=num_freqs,
+            knn_size=knn_size,
+        )
         
         self.conv_final = nn.Conv1d(emb_dims + ED_conv_out, emb_dims, 1)
         self.bn_final = nn.BatchNorm1d(emb_dims)
@@ -331,7 +348,7 @@ class ED_DGCNN(nn.Module):
 
         feats = self.conv5(x)
 
-        eigen_feature = self.sub3_ED(eigenvalues)
+        eigen_feature = self.sub3_ED(xyz, eigenvalues)
 
         # Final ###############################################################################################################
         z = torch.cat((feats, eigen_feature.permute(0,2,1)), dim=1)
